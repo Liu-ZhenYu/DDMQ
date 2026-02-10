@@ -1,0 +1,1844 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>Chronos 延时消息架构设计文档</title>
+<script src="https://cdn.jsdelivr.net/npm/mermaid@10/dist/mermaid.min.js"></script>
+<style>
+  @page {
+    size: A4;
+    margin: 20mm 15mm;
+  }
+  body {
+    font-family: "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", -apple-system, BlinkMacSystemFont, sans-serif;
+    line-height: 1.8;
+    color: #1a1a1a;
+    max-width: 900px;
+    margin: 0 auto;
+    padding: 20px 30px;
+    font-size: 14px;
+  }
+  h1 {
+    text-align: center;
+    font-size: 26px;
+    border-bottom: 3px solid #2c3e50;
+    padding-bottom: 12px;
+    margin-bottom: 30px;
+    color: #2c3e50;
+  }
+  h2 {
+    font-size: 20px;
+    color: #2c3e50;
+    border-bottom: 2px solid #3498db;
+    padding-bottom: 6px;
+    margin-top: 36px;
+    page-break-after: avoid;
+  }
+  h3 {
+    font-size: 16px;
+    color: #34495e;
+    margin-top: 24px;
+    page-break-after: avoid;
+  }
+  h4 {
+    font-size: 15px;
+    color: #555;
+    margin-top: 20px;
+  }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    margin: 16px 0;
+    font-size: 13px;
+    page-break-inside: avoid;
+  }
+  th {
+    background-color: #2c3e50;
+    color: white;
+    padding: 10px 12px;
+    text-align: left;
+    font-weight: 600;
+  }
+  td {
+    padding: 8px 12px;
+    border: 1px solid #ddd;
+  }
+  tr:nth-child(even) {
+    background-color: #f8f9fa;
+  }
+  tr:hover {
+    background-color: #eef2f7;
+  }
+  code {
+    background-color: #f4f4f4;
+    padding: 2px 6px;
+    border-radius: 3px;
+    font-family: "JetBrains Mono", "Fira Code", "SF Mono", Menlo, monospace;
+    font-size: 12.5px;
+    color: #c0392b;
+  }
+  pre {
+    background-color: #2d2d2d;
+    color: #f8f8f2;
+    padding: 16px;
+    border-radius: 6px;
+    overflow-x: auto;
+    font-size: 12.5px;
+    line-height: 1.5;
+    page-break-inside: avoid;
+  }
+  pre code {
+    background: none;
+    color: inherit;
+    padding: 0;
+  }
+  .mermaid {
+    text-align: center;
+    margin: 20px 0;
+    page-break-inside: avoid;
+  }
+  ul, ol {
+    padding-left: 24px;
+  }
+  li {
+    margin-bottom: 4px;
+  }
+  .info-box {
+    background: #eaf4fc;
+    border-left: 4px solid #3498db;
+    padding: 12px 16px;
+    margin: 16px 0;
+    border-radius: 0 6px 6px 0;
+    page-break-inside: avoid;
+  }
+  .warn-box {
+    background: #fef9e7;
+    border-left: 4px solid #f39c12;
+    padding: 12px 16px;
+    margin: 16px 0;
+    border-radius: 0 6px 6px 0;
+    page-break-inside: avoid;
+  }
+  .advantage-list {
+    list-style-type: none;
+    padding-left: 0;
+  }
+  .advantage-list li::before {
+    content: "✅ ";
+  }
+  strong {
+    color: #2c3e50;
+  }
+  .section-divider {
+    border: none;
+    border-top: 1px solid #eee;
+    margin: 30px 0;
+  }
+  .page-break {
+    page-break-before: always;
+  }
+  @media print {
+    body { padding: 0; }
+    pre { font-size: 11px; }
+    .mermaid svg { max-width: 100% !important; }
+  }
+</style>
+</head>
+<body>
+
+<h1>Chronos 延时消息架构设计文档</h1>
+
+<h2>1. 概述</h2>
+
+<p>Chronos 是 DDMQ 的延时消息服务组件，支持延时消息、循环消息、指数退避消息等多种延时投递模式。采用 RocketMQ + RocksDB 的混合存储架构，通过时间轮扫描机制实现消息的定时投递。</p>
+
+<h3>1.1 设计思路：延迟生产（Delayed Publishing）</h3>
+
+<p>Chronos 采用<strong>延迟生产</strong>方案，区别于消息队列原生的"延迟可见"模式：</p>
+
+<table>
+  <thead>
+    <tr><th>方案</th><th>原理</th><th>代表实现</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><strong>延迟可见</strong></td><td>消息已在目标队列中，Broker 控制到期后才对消费者可见</td><td>Pulsar 延时投递</td></tr>
+    <tr><td><strong>Broker 内部延迟生产</strong></td><td>Broker 将消息转存到内部 Topic，到期后重新投递到目标 Topic</td><td>RocketMQ 4.x（SCHEDULE_TOPIC_XXXX，固定 18 级）<br/>RocketMQ 5.x（TimerWheel，任意延时）</td></tr>
+    <tr><td><strong>独立服务延迟生产</strong></td><td>消息先存储在独立服务中，到期后重新写入目标 Topic</td><td>Chronos</td></tr>
+  </tbody>
+</table>
+
+<div class="info-box">
+  <strong>延迟生产的优势：</strong>
+  <ul>
+    <li>支持任意延时时间（不受固定延时级别限制）</li>
+    <li>支持消息取消（通过墓碑机制）</li>
+    <li>延时时间可以精确到秒级</li>
+    <li>适合长延时场景（小时到天级）</li>
+  </ul>
+</div>
+
+<h3>1.2 核心技术选型</h3>
+
+<div class="mermaid">
+graph LR
+  subgraph Chronos技术栈
+    A["消息暂存层<br/>RocketMQ Inner Topic<br/>(持久化、可回溯)"]
+    B["时间索引层<br/>RocksDB<br/>(Key有序性构建持久化时间轮)"]
+    C["协调层<br/>ZooKeeper<br/>(Master选举、元数据同步)"]
+  end
+  style A fill:#3498db,color:#fff,stroke:none
+  style B fill:#2ecc71,color:#fff,stroke:none
+  style C fill:#e67e22,color:#fff,stroke:none
+</div>
+
+<h2>2. 整体架构</h2>
+
+<div class="mermaid">
+graph TB
+  Producer["业务生产者"] --> PProxy["PProxy<br/>(生产者代理)"]
+  PProxy --> InnerTopic["RocketMQ Inner Topic<br/>(延时消息暂存)"]
+
+  InnerTopic -->|"各自独立全量消费<br/>(不同消费组)"| C0
+  InnerTopic -->|"独立消费"| C1
+  InnerTopic -->|"独立消费"| C2
+
+  subgraph Chronos集群
+    C0["Chronos 0 (Master)<br/>innerGroup: cg_xxx_0"]
+    C1["Chronos 1 (Backup)<br/>innerGroup: cg_xxx_1"]
+    C2["Chronos 2 (Backup)<br/>innerGroup: cg_xxx_2"]
+  end
+
+  C0 --- R0["RocksDB (本地)"]
+  C1 --- R1["RocksDB (本地)"]
+  C2 --- R2["RocksDB (本地)"]
+
+  ZK["ZooKeeper<br/>- Master选举<br/>- seekTimestamp同步<br/>- offset元数据存储"]
+
+  C0 <-->|"选举/同步"| ZK
+  C1 <-->|"选举/同步"| ZK
+  C2 <-->|"选举/同步"| ZK
+
+  style ZK fill:#e67e22,color:#fff,stroke:none
+  style InnerTopic fill:#3498db,color:#fff,stroke:none
+  style PProxy fill:#9b59b6,color:#fff,stroke:none
+  style C0 fill:#27ae60,color:#fff,stroke:none
+  style C1 fill:#95a5a6,color:#fff,stroke:none
+  style C2 fill:#95a5a6,color:#fff,stroke:none
+  style R0 fill:#2ecc71,color:#fff,stroke:none
+  style R1 fill:#bdc3c7,color:#333,stroke:none
+  style R2 fill:#bdc3c7,color:#333,stroke:none
+</div>
+
+<h2>3. 消息类型 (MsgTypes)</h2>
+
+<table>
+  <thead>
+    <tr><th>类型</th><th>值</th><th>说明</th><th>使用场景</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><code>TOMBSTONE</code></td><td>0</td><td>墓碑消息</td><td>取消已发送的延时消息</td></tr>
+    <tr><td><code>REAL_TIME</code></td><td>1</td><td>实时消息</td><td>不需要延时，立即投递</td></tr>
+    <tr><td><code>DELAY</code></td><td>2</td><td>普通延时消息</td><td>指定固定延时时间，一次性投递</td></tr>
+    <tr><td><code>LOOP_DELAY</code></td><td>3</td><td>循环延时消息</td><td>按固定间隔周期性投递</td></tr>
+    <tr><td><code>LOOP_EXPONENT_DELAY</code></td><td>4</td><td>指数循环延时消息</td><td>按指数递增间隔投递 (1s&#8594;2s&#8594;4s&#8594;8s)</td></tr>
+  </tbody>
+</table>
+
+<h3>典型使用场景</h3>
+<ul>
+  <li><strong>DELAY</strong>：订单创建后 30 分钟检查支付状态</li>
+  <li><strong>TOMBSTONE</strong>：用户支付成功后，取消"未支付自动取消"的延时消息</li>
+  <li><strong>LOOP_DELAY</strong>：每小时定时同步数据</li>
+  <li><strong>LOOP_EXPONENT_DELAY</strong>：消息消费失败后的退避重试</li>
+</ul>
+
+<h2>4. 核心设计原理</h2>
+
+<h3>4.1 基于 RocksDB 的持久化时间轮</h3>
+
+<p>Chronos 利用 <strong>RocksDB 的 Key 有序性</strong>构建持久化时间轮：</p>
+
+<div class="info-box">
+  <strong>RocksDB Key 设计：</strong><br/>
+  <code>Key = timestamp-type-expire-times-timed-interval-uuid</code><br/>
+  其中 <code>timestamp</code>（触发时间戳，秒级）作为前缀，利用字典序自动排序。
+</div>
+
+<table>
+  <thead>
+    <tr><th>RocksDB Key</th><th>Value</th><th>说明</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><code>1700000100-2-...-uuid1</code></td><td>消息体1</td><td>T=100</td></tr>
+    <tr><td><code>1700000100-2-...-uuid2</code></td><td>消息体2</td><td>T=100</td></tr>
+    <tr><td><code>1700000100-3-...-uuid3</code></td><td>消息体3</td><td>T=100</td></tr>
+    <tr><td><code>1700000101-2-...-uuid4</code></td><td>消息体4</td><td>T=101</td></tr>
+    <tr><td><code>1700000102-2-...-uuid5</code></td><td>消息体5</td><td>T=102</td></tr>
+  </tbody>
+</table>
+
+<p><strong>时间轮扫描机制</strong>：Push Worker 通过 RocksDB 的 <code>seek()</code> 操作，精准定位当前秒级需要触发的消息。</p>
+
+<pre><code>// 定位到当前时间戳的起始位置
+RocksIterator it = RDB.newIterator();
+it.seek(KeyUtils.genSeekKey(seekTimestamp));  // seek("1700000100")
+
+// 遍历当前时间戳的所有消息
+while (it.isValid() &amp;&amp; isCurrentTimestamp(it.key())) {
+    processAndSend(it.value());
+    it.next();
+}
+
+// 递增时间戳，处理下一秒
+seekTimestamp++;</code></pre>
+
+<div class="info-box">
+  <strong>设计优势：</strong>
+  <ul>
+    <li>O(1) 时间复杂度定位到期消息（利用 seek）</li>
+    <li>无需遍历全量数据</li>
+    <li>天然支持持久化，重启后可恢复</li>
+  </ul>
+</div>
+
+<h3>4.2 消息写入流程</h3>
+
+<div class="mermaid">
+flowchart TB
+  A["业务生产者"] --> B["PProxy"]
+  B -->|"识别为延时消息<br/>路由到 Inner Topic"| C["RocketMQ Inner Topic<br/>(R_xxx_chronos_inner)"]
+  C -->|"MqPullService 拉取"| D{"checkAndPutToDefaultCF()<br/>timestamp > seekTimestamp?"}
+  D -->|"是：到期时间在未来"| E["写入 RocksDB<br/>(等待时间轮扫描)"]
+  D -->|"否：已到期或即将到期"| F["触发直投模式<br/>(跳过 RocksDB，直接发送)"]
+
+  style A fill:#9b59b6,color:#fff,stroke:none
+  style B fill:#9b59b6,color:#fff,stroke:none
+  style C fill:#3498db,color:#fff,stroke:none
+  style D fill:#f39c12,color:#fff,stroke:none
+  style E fill:#2ecc71,color:#fff,stroke:none
+  style F fill:#e74c3c,color:#fff,stroke:none
+</div>
+
+<h3>4.3 直投模式（关键优化）</h3>
+
+<p>当接收到的延时消息<strong>已到期或延时时间很短</strong>时，Chronos 判断不需要将其写入 RocksDB 持久化，而是触发<strong>直投模式</strong>，直接将其推送到目标 Topic。</p>
+
+<pre><code>// Batcher.java - 直投模式判断
+public boolean checkAndPutToDefaultCF(InternalKey internalKey, ...) {
+    lock.lock();
+    try {
+        if (KeyUtils.afterSeekTimestamp(internalKey.getTimestamp())) {
+            // 到期时间 > 当前扫描时间 → 写入 RocksDB
+            putToDefaultCF(...);
+            return true;
+        }
+        // 到期时间 ≤ 当前扫描时间 → 不写入，返回 false 触发直投
+        return false;
+    } finally {
+        lock.unlock();
+    }
+}
+
+// MqPullService.java - 直投处理
+if (BATCHER.checkAndPutToDefaultCF(internalKey, ...)) {
+    return;  // 已写入 RocksDB，等待扫描
+}
+// 直投模式：跳过 RocksDB，直接发送
+putToBlockingQueue(internalKey, internalValue);</code></pre>
+
+<div class="info-box">
+  <strong>直投模式的优势：</strong>
+  <ul>
+    <li>减少 RocksDB 写入压力</li>
+    <li>降低消息投递延迟</li>
+    <li>避免短延时消息被"错过"</li>
+  </ul>
+</div>
+
+<h3>4.4 消息投递流程</h3>
+
+<div class="mermaid">
+flowchart TB
+  A["seekTimestamp = 100"] --> B["RocksDB<br/>RocksIterator.seek('100')"]
+  B --> C["扫描 T=100 的所有消息"]
+  C --> D["发送到目标 Topic<br/>(通过 PProxy)"]
+  D --> E["seekTimestamp++ (101)"]
+  E --> F["上报 seekTimestamp 到 ZK"]
+  F -->|"继续下一轮"| A
+
+  style A fill:#3498db,color:#fff,stroke:none
+  style B fill:#2ecc71,color:#fff,stroke:none
+  style C fill:#2ecc71,color:#fff,stroke:none
+  style D fill:#9b59b6,color:#fff,stroke:none
+  style E fill:#3498db,color:#fff,stroke:none
+  style F fill:#e67e22,color:#fff,stroke:none
+</div>
+
+<h3>4.5 墓碑机制（消息取消）</h3>
+
+<p>通过写入<strong>墓碑记录</strong>实现消息取消&mdash;&mdash;这是消息队列原生延时难以做到的关键能力。</p>
+
+<div class="mermaid">
+flowchart TB
+  A["1. 业务发送取消请求<br/>携带原消息的 uniqDelayMsgId"] --> B["2. Chronos 创建墓碑消息<br/>TOMBSTONE 类型<br/>Key: timestamp-0-...-original_uuid"]
+  B --> C["3. 扫描时检测墓碑"]
+  C --> D["先读取墓碑<br/>记录需取消的消息 ID"]
+  D --> E{"遇到被取消的消息?"}
+  E -->|"是"| F["跳过发送"]
+  E -->|"否"| G["正常发送"]
+
+  style A fill:#3498db,color:#fff,stroke:none
+  style B fill:#e74c3c,color:#fff,stroke:none
+  style F fill:#e74c3c,color:#fff,stroke:none
+  style G fill:#2ecc71,color:#fff,stroke:none
+</div>
+
+<pre><code>// MqPushService.java - 墓碑检测
+if (internalKey.getType() == MsgTypes.TOMBSTONE.getValue()) {
+    // 记录需要取消的消息 ID
+    needCancelMap.put(uniqDelayMsgId, tombstoneKey);
+    continue;
+}
+
+// 检查当前消息是否被取消
+if (needCancelMap.containsKey(uniqDelayMsgId)) {
+    LOGGER.info("cancel message, dMsgId:{}", dMsgId);
+    continue;  // 跳过，不发送
+}</code></pre>
+
+<div class="page-break"></div>
+
+<h2>5. 高可用设计</h2>
+
+<h3>5.1 Master-Backup 模式</h3>
+
+<pre><code># 配置示例
+clusterName: test
+groupName: group_0          # 同一 group 内选举 Master
+innerGroup: cg_xxx_0        # 每个节点使用不同的消费组</code></pre>
+
+<div class="info-box">
+  <strong>关键设计点：</strong>
+  <ul>
+    <li><strong>groupName 相同</strong>：通过 ZooKeeper 进行 Master 选举，同一 group 内只有一个 Master</li>
+    <li><strong>innerGroup 不同</strong>：每个节点使用独立的消费组，实现各自全量消费</li>
+  </ul>
+</div>
+
+<h3>5.2 数据冗余</h3>
+
+<div class="mermaid">
+graph TB
+  IT["RocketMQ Inner Topic<br/>(消息持久化层 - 数据源)"]
+
+  IT -->|"独立消费组 cg_xxx_0"| N0["RocksDB (全量)<br/>Node 0"]
+  IT -->|"独立消费组 cg_xxx_1"| N1["RocksDB (全量)<br/>Node 1"]
+  IT -->|"独立消费组 cg_xxx_2"| N2["RocksDB (全量)<br/>Node 2"]
+
+  style IT fill:#3498db,color:#fff,stroke:none
+  style N0 fill:#2ecc71,color:#fff,stroke:none
+  style N1 fill:#2ecc71,color:#fff,stroke:none
+  style N2 fill:#2ecc71,color:#fff,stroke:none
+</div>
+
+<p>每个 Chronos 节点都有完整的数据副本，故障切换时无需从 MQ 重新拉取。</p>
+
+<h3>5.3 ZooKeeper 元数据同步机制</h3>
+
+<p>ZooKeeper 存储两类关键元数据，用于 Master-Backup 之间的状态同步：</p>
+
+<div class="mermaid">
+graph TB
+  Root["/chronos"]
+  Master["/master"]
+  Group["/group_0<br/>LeaderSelector节点"]
+  Meta["/meta"]
+  Offsets["/offsets<br/>消费位点 Map&lt;qid, offset&gt;"]
+  Seek["/seektimestamp<br/>扫描时间戳"]
+
+  Root --> Master
+  Root --> Meta
+  Master --> Group
+  Meta --> Offsets
+  Meta --> Seek
+
+  style Root fill:#e67e22,color:#fff,stroke:none
+  style Master fill:#3498db,color:#fff,stroke:none
+  style Meta fill:#3498db,color:#fff,stroke:none
+  style Group fill:#95a5a6,color:#fff,stroke:none
+  style Offsets fill:#2ecc71,color:#fff,stroke:none
+  style Seek fill:#2ecc71,color:#fff,stroke:none
+</div>
+
+<h4>5.3.1 offset 元数据（消费位点同步）</h4>
+
+<p><strong>存储内容</strong>：Master 消费 Inner Topic 各个 Queue 的消费位点</p>
+
+<pre><code>// /chronos/meta/offsets
+{
+  "qid_0": 12345,
+  "qid_1": 12340,
+  "qid_2": 12350
+}</code></pre>
+
+<div class="mermaid">
+sequenceDiagram
+  participant M as Master节点
+  participant ZK as ZooKeeper
+  participant B as Backup节点
+
+  M->>M: 1. 消费 Inner Topic 消息
+  M->>ZK: 2. 定期上传消费位点<br/>uploadOffsetsToZk()
+  ZK-->>B: 3. Watch 机制通知变化
+  B->>B: 4. 更新本地 zkQidOffsets
+  Note over B: 消费消息时检查:<br/>if (msg.offset > zkQidOffset)<br/>  failOffsets.add(offset)<br/>  continue
+  Note over B: 确保 Backup 消费进度 ≤ Master
+</div>
+
+<table>
+  <thead>
+    <tr><th>目的</th><th>说明</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><strong>Backup 进度控制</strong></td><td>确保 Backup 不会消费超过 Master 已处理的消息</td></tr>
+    <tr><td><strong>故障切换一致性</strong></td><td>新 Master 接管时，知道从哪个 offset 继续处理</td></tr>
+    <tr><td><strong>避免数据不一致</strong></td><td>防止 Backup 超前消费导致切换后重复/遗漏消息</td></tr>
+  </tbody>
+</table>
+
+<h4>5.3.2 seekTimestamp 元数据（扫描进度同步）</h4>
+
+<p><strong>存储内容</strong>：Master 当前扫描到的时间戳（秒级）</p>
+
+<pre><code>// /chronos/meta/seektimestamp
+1700000100</code></pre>
+
+<div class="mermaid">
+sequenceDiagram
+  participant M as Master节点
+  participant ZK as ZooKeeper
+  participant B as Backup节点
+
+  M->>M: 1. 扫描 RocksDB，发送到期消息
+  M->>M: 2. seekTimestamp++ 递增
+  M->>ZK: 3. 定期上传<br/>uploadSeekTimestampToZk()
+  ZK-->>B: 4. Watch 机制通知变化
+  B->>B: 5. 更新本地 zkSeekTimestamp
+  Note over B: 扫描时检查:<br/>if (seekTimestamp >= zkSeekTimestamp)<br/>  sleep(2s) // 不能超过Master<br/>  return
+</div>
+
+<table>
+  <thead>
+    <tr><th>目的</th><th>说明</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><strong>Backup 扫描限速</strong></td><td>确保 Backup 扫描进度 &le; Master，避免重复投递</td></tr>
+    <tr><td><strong>故障切换定位</strong></td><td>新 Master 从 zkSeekTimestamp 位置继续扫描</td></tr>
+    <tr><td><strong>数据一致性</strong></td><td>保证切换前后消息投递的连续性</td></tr>
+  </tbody>
+</table>
+
+<h4>5.3.3 两者的协同作用</h4>
+
+<div class="mermaid">
+flowchart LR
+  A["Inner Topic"] -->|"offset 控制<br/>消费进度"| B["RocksDB"]
+  B -->|"seekTimestamp<br/>控制扫描进度"| C["目标 Topic"]
+
+  style A fill:#3498db,color:#fff,stroke:none
+  style B fill:#2ecc71,color:#fff,stroke:none
+  style C fill:#9b59b6,color:#fff,stroke:none
+</div>
+
+<div class="info-box">
+  <strong>为什么需要两个元数据？</strong>
+  <ul>
+    <li><strong>offset</strong>：管理 Inner Topic &rarr; RocksDB 的消费进度</li>
+    <li><strong>seekTimestamp</strong>：管理 RocksDB &rarr; 目标 Topic 的投递进度</li>
+  </ul>
+  <p>两者共同确保故障切换时：</p>
+  <ol>
+    <li>不会从 MQ 重复消费已写入 RocksDB 的消息</li>
+    <li>不会重复投递已发送到目标 Topic 的消息</li>
+  </ol>
+</div>
+
+<h3>5.4 故障切换</h3>
+
+<pre><code>// MasterElection.java - 新 Master 必须等待数据同步
+while (seekTimestamp &lt; zkSeekTimestamp &amp;&amp; zkSeekTimestamp > 0) {
+    // 等待本地 seekTimestamp 追上 ZK 上的进度
+    TimeUnit.MILLISECONDS.sleep(sleepMs);
+}</code></pre>
+
+<table>
+  <thead>
+    <tr><th>故障场景</th><th>恢复方式</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>Master 挂掉</td><td>Backup 通过 ZK 选举成为新 Master，等待 seekTimestamp 同步后接管</td></tr>
+    <tr><td>RocksDB 损坏</td><td>从 RocketMQ Inner Topic 重新消费重建数据</td></tr>
+    <tr><td>整个 Group 不可用</td><td>从 ZK 获取 offset，重新消费 Inner Topic</td></tr>
+  </tbody>
+</table>
+
+<div class="page-break"></div>
+
+<h2>6. 性能优化策略</h2>
+
+<p>Chronos 在 RocksDB 读写路径上做了七项核心性能优化，分别解决写入 IO 次数、CPU 与磁盘的平衡、热数据读取速度、无效磁盘读取、大 value 写放大、过期数据堆积、L0 文件堆积等问题。</p>
+
+<h3>6.1 批量写入（WriteBatch 合并 IO）</h3>
+
+<h4>解决的问题</h4>
+<p>如果每来一条消息就调用一次 <code>RocksDB.put()</code>，每次 put 都需要：写 WAL 日志（磁盘写一次）、插入 memtable（内存操作）、fsync 等待磁盘确认。1 万条消息就是 1 万次磁盘 IO。</p>
+
+<h4>实现方式</h4>
+<p>Chronos 使用 RocksDB 的 <code>WriteBatch</code> 接口，先在内存里把多条 put 操作攒到一个 WriteBatch 对象里，然后调用一次 <code>DB.write(writeBatch)</code> 一起提交。</p>
+
+<pre><code>// Batcher.java - 批量写入 RocksDB
+private WriteBatch wb = new WriteBatch();
+private volatile int itemNum = 0;
+
+// 触发点1：攒够 10000 条自动刷盘（大流量场景的上限保护）
+private void checkFrequency() {
+    if (itemNum >= PULL_BATCH_ITEM_NUM) {  // PULL_BATCH_ITEM_NUM = 10000
+        flush();
+    }
+}
+
+// 触发点2：每次 pullMessage() 处理完后强制刷盘（见 MqPullService.java:155）
+public void flush() {
+    lock.lock();
+    try {
+        if (itemNum > 0) {
+            while (!RDB.writeSync(wb)) {   // 一次性把攒的消息全部写入
+                TimeUnit.MILLISECONDS.sleep(200);
+            }
+            wb.clear();
+            itemNum = 0;
+        }
+    } finally {
+        lock.unlock();
+    }
+}</code></pre>
+
+<h4>两个 flush 触发时机</h4>
+<table>
+  <thead>
+    <tr><th>触发条件</th><th>代码位置</th><th>适用场景</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><code>itemNum &gt;= 10000</code></td><td><code>Batcher.java:50</code></td><td>大流量：多个 pull 线程并发写入，防止 WriteBatch 无限膨胀</td></tr>
+    <tr><td>每批 pull 处理完</td><td><code>MqPullService.java:155</code></td><td>常规/低流量：不管攒了几条，这批消息处理完就立刻刷盘</td></tr>
+  </tbody>
+</table>
+
+<div class="warn-box">
+  <strong>10000 这个阈值不是"必须等到 10000 条才写"。</strong>正常情况下每次 <code>pullMessage()</code>（最多拉 200 条）处理完就会强制 <code>flush()</code>，延迟在毫秒级。10000 只在大流量多线程并发 put 时起到提前刷盘的作用。
+</div>
+
+<div class="info-box">
+  <strong>效果：</strong>10000 条消息只需要 <strong>1 次 WAL 写入 + 1 次 fsync</strong>，而不是 10000 次。磁盘 IO 次数降低了几个数量级。
+</div>
+
+<h3>6.2 分级压缩（Compression Per Level）</h3>
+
+<h4>背景：RocksDB 的 LSM 树分层</h4>
+<p>RocksDB 的数据从内存到磁盘分了 7 层（Level 0 ~ Level 6）：</p>
+
+<div class="mermaid">
+graph LR
+  M["内存 memtable"] -->|"flush"| L0["Level 0<br/>最新数据"]
+  L0 -->|"compaction"| L1["Level 1"]
+  L1 --> L24["Level 2-4<br/>数据逐渐变冷"]
+  L24 --> L56["Level 5-6<br/>最老的数据"]
+
+  style M fill:#e74c3c,color:#fff,stroke:none
+  style L0 fill:#e67e22,color:#fff,stroke:none
+  style L1 fill:#f39c12,color:#fff,stroke:none
+  style L24 fill:#3498db,color:#fff,stroke:none
+  style L56 fill:#2c3e50,color:#fff,stroke:none
+</div>
+
+<h4>实现方式</h4>
+<pre><code>// OptionsConfig.java:85-89
+COMPRESSION_TYPES.addAll(Arrays.asList(
+    CompressionType.NO_COMPRESSION,      // Level 0 - 不压缩
+    CompressionType.NO_COMPRESSION,      // Level 1 - 不压缩
+    CompressionType.LZ4_COMPRESSION,     // Level 2 - LZ4 压缩
+    CompressionType.LZ4_COMPRESSION,     // Level 3 - LZ4 压缩
+    CompressionType.LZ4_COMPRESSION,     // Level 4 - LZ4 压缩
+    CompressionType.ZSTD_COMPRESSION,    // Level 5 - ZSTD 压缩
+    CompressionType.ZSTD_COMPRESSION)    // Level 6 - ZSTD 压缩
+);</code></pre>
+
+<h4>为什么这样分</h4>
+<table>
+  <thead>
+    <tr><th>层级</th><th>压缩方式</th><th>原因</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>L0, L1</td><td>不压缩</td><td>数据写入的"入口"，读写最频繁。不压缩 = 不花 CPU 做压缩/解压，<strong>写入速度最快</strong></td></tr>
+    <tr><td>L2-L4</td><td>LZ4</td><td>数据开始变冷。LZ4 是<strong>速度优先</strong>的压缩算法，压缩比不算高但速度极快，CPU 开销很小</td></tr>
+    <tr><td>L5-L6</td><td>ZSTD</td><td>最冷的数据。ZSTD 压缩比很高（能压到原来的 1/3~1/5），但 CPU 开销大。放在冷数据层，压一次就存着，很少解压</td></tr>
+  </tbody>
+</table>
+
+<div class="info-box">
+  <strong>调优原则</strong>（源码注释 <code>OptionsConfig.java:72-84</code>）：
+  <ul>
+    <li><strong>IO 瓶颈</strong>（<code>%util</code> 持续 100%）：将 L0、L1 也开启压缩，用 CPU 换 IO</li>
+    <li><strong>CPU 瓶颈</strong>（compaction 线程吃满 CPU）：将更多层设为不压缩，用 IO 换 CPU</li>
+  </ul>
+</div>
+
+<h3>6.3 Row Cache（行级缓存）</h3>
+
+<h4>解决的问题</h4>
+<p>RocksDB 读一条数据的正常流程：查 memtable &rarr; 查 Block Cache &rarr; 读磁盘 SST 文件 &rarr; 解压 &rarr; 返回。每次读磁盘都涉及 IO 操作。</p>
+
+<h4>实现方式</h4>
+<pre><code>// OptionsConfig.java:49
+.setRowCache(new LRUCache(1024 * SizeUnit.MB, 16, true, 5))</code></pre>
+
+<table>
+  <thead>
+    <tr><th>参数</th><th>值</th><th>含义</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>容量</td><td>1024 MB</td><td>缓存总大小 1GB</td></tr>
+    <tr><td>numShardBits</td><td>16</td><td>分 16 个 shard（分片）</td></tr>
+    <tr><td>strictCapacityLimit</td><td>true</td><td>启用严格容量限制</td></tr>
+    <tr><td>highPriBitPoolRatio</td><td>5</td><td>LRU 优先级位数</td></tr>
+  </tbody>
+</table>
+
+<h4>工作原理</h4>
+<p>Row Cache 在读取流程的最前面加了一层缓存，缓存的是<strong>完整的 key-value 对</strong>：</p>
+
+<div class="mermaid">
+flowchart LR
+  A["查 Row Cache"] -->|"命中"| R["直接返回"]
+  A -->|"未命中"| B["查 memtable"]
+  B --> C["查 Block Cache"]
+  C --> D["读磁盘 SST"]
+  D --> E["解压返回"]
+
+  style A fill:#e74c3c,color:#fff,stroke:none
+  style R fill:#27ae60,color:#fff,stroke:none
+</div>
+
+<div class="info-box">
+  <strong>为什么分 16 个 shard？</strong>如果只有 1 个 cache，多线程同时读就要互相等锁。分成 16 个独立分片后，不同线程大概率访问不同分片，<strong>减少锁竞争</strong>，提升并发读取性能。
+</div>
+
+<h3>6.4 Bloom Filter（布隆过滤器）</h3>
+
+<h4>解决的问题</h4>
+<p>RocksDB 数据存在磁盘上的多个 SST 文件里。查一个 key 时，可能要检查好几个 SST 文件，每检查一个文件就要读一次磁盘。</p>
+
+<h4>实现方式</h4>
+<pre><code>// OptionsConfig.java:67-70
+BLOCK_BASED_TABLE_CONFIG
+    .setFilter(BLOOM_FILTER)                     // 启用布隆过滤器
+    .setCacheIndexAndFilterBlocks(true)           // 把过滤器放到 Block Cache 内存中
+    .setPinL0FilterAndIndexBlocksInCache(true);   // L0 层的过滤器永远钉在内存里
+
+// OptionsConfig.java:103
+.setOptimizeFiltersForHits(true);                 // 优化正向查询的 filter 性能</code></pre>
+
+<h4>工作原理</h4>
+<p>Bloom Filter 是一个<strong>概率型数据结构</strong>，能快速判断"这个 key 肯定不在这个文件里"：</p>
+
+<div class="mermaid">
+flowchart TB
+  Q["查找 key='abc'"] --> F1{"SST 文件 1<br/>Bloom Filter"}
+  F1 -->|"不在"| S1["跳过（不读磁盘）"]
+  F1 -->|"可能在"| R1["读磁盘验证"]
+  Q --> F2{"SST 文件 2<br/>Bloom Filter"}
+  F2 -->|"不在"| S2["跳过（不读磁盘）"]
+  Q --> F3{"SST 文件 3<br/>Bloom Filter"}
+  F3 -->|"可能在"| R3["读磁盘验证 &rarr; 找到"]
+
+  style S1 fill:#27ae60,color:#fff,stroke:none
+  style S2 fill:#27ae60,color:#fff,stroke:none
+  style R3 fill:#3498db,color:#fff,stroke:none
+</div>
+
+<h4>三个额外优化</h4>
+<table>
+  <thead>
+    <tr><th>配置</th><th>作用</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><code>setCacheIndexAndFilterBlocks(true)</code></td><td>把 Bloom Filter 数据放在 Block Cache 内存里，查 filter 本身也不需要读磁盘</td></tr>
+    <tr><td><code>setPinL0FilterAndIndexBlocksInCache(true)</code></td><td>L0 层的 filter 永远驻留内存，不会被 LRU 淘汰。因为 L0 是读写最频繁的层</td></tr>
+    <tr><td><code>setOptimizeFiltersForHits(true)</code></td><td>当大部分查询都能命中时，优化 filter 的内存布局，减少 CPU 开销</td></tr>
+  </tbody>
+</table>
+
+<h3>6.5 大消息分片</h3>
+
+<h4>解决的问题</h4>
+<p>RocksDB 的 value 如果太大（比如 10KB），会导致：</p>
+<ul>
+  <li><strong>写放大</strong>：compaction 时要搬运整个大 value，IO 开销大</li>
+  <li><strong>读放大</strong>：即使只需要检查这个 key 是否存在，也要把整个大 value 读出来</li>
+  <li><strong>Block Cache 效率低</strong>：一个大 value 可能占满整个 block，挤掉其他小数据</li>
+</ul>
+
+<h4>实现方式</h4>
+<p>写入时拆分（<code>Batcher.java:122-147</code>）：</p>
+<pre><code>byte[] bytes = strVal.getBytes(Charsets.UTF_8);
+if (bytes.length &lt;= MSG_BYTE_BASE_LEN) {        // MSG_BYTE_BASE_LEN = 1000 字节
+    // 小消息，直接写入一个 KV 对
+    putToDefaultCF(internalKey.genUniqDelayMsgId(), bytes, ...);
+} else {
+    // 大消息，切成多个 1000 字节的片段分别写入
+    List&lt;byte[]&gt; list = ByteUtils.divideArray(bytes, MSG_BYTE_BASE_LEN);
+    for (int i = 0; i &lt; list.size(); i++) {
+        internalKey.setSegmentNum(list.size());      // 记录总共几片
+        internalKey.setSegmentIndex(SEGMENT_INDEX_BASE + i);  // 记录当前第几片
+        putToDefaultCF(internalKey.genUniqDelayMsgIdWithSegmentInfoIfHas(),
+                       list.get(i), ...);
+    }
+}</code></pre>
+
+<p>读取时重新合并（<code>MqPushService.java:204-216</code>）：</p>
+<pre><code>if (internalKey.getSegmentNum() > 0) {
+    OUTPUT.write(it.value());                        // 追加到缓冲区
+    if (还不是最后一个分片) {
+        continue;                                     // 继续读下一个分片
+    }
+    bytes = OUTPUT.toByteArray();                     // 全部分片读完，合并成完整消息
+    OUTPUT.reset();
+}</code></pre>
+
+<div class="info-box">
+  <strong>效果：</strong>拆成 1000 字节的小片段后，每个片段在 RocksDB 里都是普通大小的 KV 对，compaction 和缓存都更高效，减少大 value 带来的写放大和读放大。
+</div>
+
+<h3>6.6 定时范围删除（DeleteRange）</h3>
+
+<h4>解决的问题</h4>
+<p>已投递完的消息（seekTimestamp 之前的数据）还留在 RocksDB 里，会占用磁盘空间、增加 compaction 工作量、让 SST 文件越来越多。</p>
+
+<h4>实现方式</h4>
+<pre><code>// DeleteBgWorker.java - 每 10 分钟批量删除过期数据
+SCHEDULE.scheduleAtFixedRate(() -&gt; {
+    byte[] beginKey = String.valueOf(MIN_TIMESTAMP).getBytes();
+    byte[] endKey = String.valueOf(seekTimestamp - SAVE_HOURS_OF_DATA * 3600).getBytes();
+    RDB.deleteFilesInRange(CFManager.CFH_DEFAULT, beginKey, endKey);
+}, 1, 10, TimeUnit.MINUTES);
+
+// RDB.java:78-81 - 底层调用 RocksDB 的 deleteRange
+public static boolean deleteFilesInRange(ColumnFamilyHandle cfh, byte[] beginKey, byte[] endKey) {
+    DB.deleteRange(cfh, beginKey, endKey);  // 范围删除，不是逐条删除
+}</code></pre>
+
+<h4>deleteRange vs 逐条 delete</h4>
+<table>
+  <thead>
+    <tr><th>方式</th><th>1000 万条过期数据的 IO 开销</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>逐条 <code>delete()</code></td><td>写 1000 万个 tombstone 标记 = 大量 IO</td></tr>
+    <tr><td><code>deleteRange()</code></td><td>只写 1 条范围标记 = 几乎零 IO</td></tr>
+  </tbody>
+</table>
+
+<div class="info-box">
+  <strong>效果：</strong>用极小的 IO 开销回收大量过期数据占用的空间，防止数据无限增长。默认保留 6 小时数据。
+</div>
+
+<h3>6.7 限流策略（Write Stall）</h3>
+
+<h4>解决的问题</h4>
+<p>当写入速度远超过 compaction 速度时，Level 0 的 SST 文件会越堆越多，最终导致读性能急剧下降甚至内存溢出。</p>
+
+<h4>实现方式</h4>
+<pre><code>// OptionsConfig.java:98-99
+COLUMN_FAMILY_OPTIONS_DEFAULT
+    .setLevel0SlowdownWritesTrigger(dbConfig.getLevel0SlowdownWritesTrigger())  // 默认 30
+    .setLevel0StopWritesTrigger(dbConfig.getLevel0StopWritesTrigger());         // 默认 50</code></pre>
+
+<table>
+  <thead>
+    <tr><th>阶段</th><th>触发条件</th><th>行为</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>正常写入</td><td>L0 文件数 &lt; 30</td><td>全速写入，不限制</td></tr>
+    <tr><td style="color:#f39c12;font-weight:bold;">减速写入</td><td>L0 文件数 = 30</td><td>RocksDB 自动降低写入速率，给 compaction 追赶的时间</td></tr>
+    <tr><td style="color:#e74c3c;font-weight:bold;">停止写入</td><td>L0 文件数 = 50</td><td>完全阻塞写入，直到 compaction 将 L0 文件数降下来</td></tr>
+  </tbody>
+</table>
+
+<p>配合 35 个后台 compaction 线程（<code>maxBackgroundCompactions</code>）和 10 个 flush 线程（<code>maxBackgroundFlushes</code>），尽量减少 Write Stall 发生的概率。</p>
+
+<h3>6.8 性能优化总结</h3>
+
+<table>
+  <thead>
+    <tr><th>优化机制</th><th>解决什么问题</th><th>核心原理</th><th>对应代码</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><strong>批量写入</strong></td><td>逐条写太慢（IO 次数多）</td><td>攒一批一起写，1 次 IO 替代上万次</td><td><code>Batcher.java:50-72</code></td></tr>
+    <tr><td><strong>分级压缩</strong></td><td>CPU 和磁盘资源平衡</td><td>热数据不压缩（快），冷数据重压缩（省空间）</td><td><code>OptionsConfig.java:85-89</code></td></tr>
+    <tr><td><strong>Row Cache</strong></td><td>频繁读磁盘慢</td><td>1GB 内存缓存热点 KV，命中直接返回</td><td><code>OptionsConfig.java:49</code></td></tr>
+    <tr><td><strong>Bloom Filter</strong></td><td>查 key 要扫多个 SST 文件</td><td>快速排除"肯定不在这个文件"的情况</td><td><code>OptionsConfig.java:67-70</code></td></tr>
+    <tr><td><strong>大消息分片</strong></td><td>大 value 导致写放大/读放大</td><td>拆成 1000 字节小段分别存储</td><td><code>Batcher.java:122-147</code></td></tr>
+    <tr><td><strong>定时范围删除</strong></td><td>过期数据越堆越多</td><td>deleteRange 一次标记删除整个时间范围</td><td><code>RDB.java:78-81</code></td></tr>
+    <tr><td><strong>Write Stall 限流</strong></td><td>L0 文件堆积导致读性能下降</td><td>L0 文件过多时自动减速/停写</td><td><code>OptionsConfig.java:98-99</code></td></tr>
+  </tbody>
+</table>
+
+<h2>7. 服务生命周期</h2>
+
+<h3>7.1 启动流程</h3>
+
+<p>Chronos 启动时按严格顺序初始化各组件（<code>ChronosStartup.java</code>），任何一步失败都会阻止后续组件启动：</p>
+
+<div class="mermaid">
+flowchart TB
+  S1["1. ConfigManager.initConfig()<br/>加载 chronos.yaml"] --> S2["2. MetricService.init()<br/>初始化监控指标"]
+  S2 --> S3["3. RDB.init(dbPath)<br/>打开 RocksDB"]
+  S3 --> S4["4. ZkUtils.init()<br/>连接 ZooKeeper"]
+  S4 --> S5["5. MetaService.load()<br/>加载 seekTimestamp"]
+  S5 --> S6["6. MasterElection<br/>Master选举或单机模式"]
+  S6 --> S7["7. PullWorker.start()"]
+  S7 --> S8["8. PushWorker.start()"]
+  S8 --> S9["9. DeleteBgWorker.start()"]
+  S9 --> S10["10. NettyHttpServer.start()<br/>端口 2222"]
+  S10 --> S11["CountDownLatch 阻塞等待"]
+
+  style S1 fill:#3498db,color:#fff,stroke:none
+  style S3 fill:#2ecc71,color:#fff,stroke:none
+  style S4 fill:#e67e22,color:#fff,stroke:none
+  style S6 fill:#e74c3c,color:#fff,stroke:none
+  style S10 fill:#9b59b6,color:#fff,stroke:none
+</div>
+
+<h3>7.2 优雅关闭</h3>
+
+<p>通过 JVM Shutdown Hook 注册关闭流程，确保数据不丢失（与启动顺序相反）：</p>
+
+<div class="mermaid">
+flowchart TB
+  D1["1. NettyHttpServer.stop()<br/>停止 HTTP 请求"] --> D2["2. PullWorker.stop()<br/>等待当前批次完成"]
+  D2 --> D3["3. PushWorker.stop()<br/>等待发送队列清空"]
+  D3 --> D4["4. DeleteBgWorker.stop()"]
+  D4 --> D5["5. MqConsumeStatService.stop()<br/>上传最终 offset 到 ZK"]
+  D5 --> D6["6. ZkUtils.close()"]
+  D6 --> D7["7. RDB.close()<br/>关闭 RocksDB"]
+  D7 --> D8["8. CountDownLatch.countDown()<br/>释放主线程"]
+
+  style D1 fill:#e74c3c,color:#fff,stroke:none
+  style D5 fill:#e67e22,color:#fff,stroke:none
+  style D7 fill:#2ecc71,color:#fff,stroke:none
+</div>
+
+<h3>7.3 单机模式 vs 集群模式</h3>
+
+<table>
+  <thead>
+    <tr><th>模式</th><th>配置</th><th>Master 选举</th><th>ZK 依赖</th><th>适用场景</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>集群模式</td><td><code>standAlone: false</code></td><td>Curator LeaderSelector</td><td>必须</td><td>生产环境</td></tr>
+    <tr><td>单机模式</td><td><code>standAlone: true</code></td><td>跳过，直接设为 MASTERING</td><td>仅元数据</td><td>开发/测试</td></tr>
+  </tbody>
+</table>
+
+<h2>8. 双线程池投递架构</h2>
+
+<p>Chronos 的消息投递使用<strong>两个独立的线程池</strong>，分别处理不同来源的消息（<code>MqPushService.java</code>）：</p>
+
+<div class="mermaid">
+flowchart LR
+  subgraph MqPushService
+    direction TB
+    P1["pushThreadPool<br/>50 线程 / 队列 100,000"]
+    P2["directPushThreadPool<br/>50 线程 / 队列 100,000"]
+  end
+
+  DB["RocksDB 扫描<br/>到期消息"] --> P1
+  DM["直投消息<br/>(跳过 RocksDB)"] --> P2
+  P1 --> Target["PProxy &rarr; 目标 Topic"]
+  P2 --> Target
+
+  style DB fill:#2ecc71,color:#fff,stroke:none
+  style DM fill:#e74c3c,color:#fff,stroke:none
+  style P1 fill:#3498db,color:#fff,stroke:none
+  style P2 fill:#9b59b6,color:#fff,stroke:none
+  style Target fill:#f39c12,color:#fff,stroke:none
+</div>
+
+<div class="info-box">
+  <strong>为什么需要两个线程池？</strong>
+  <ul>
+    <li><strong>隔离性</strong>：直投消息不会被大量 RocksDB 扫描消息阻塞</li>
+    <li><strong>优先级</strong>：直投消息通常更紧急（已到期），需要独立的处理通道</li>
+    <li><strong>背压控制</strong>：两个队列各自独立的容量控制，互不影响</li>
+  </ul>
+</div>
+
+<h2>9. 消息格式与编码</h2>
+
+<h3>9.1 InternalKey 结构</h3>
+
+<p>消息在 RocksDB 中的 Key 由多个字段拼接而成：</p>
+
+<table>
+  <thead>
+    <tr><th>字段</th><th>说明</th><th>示例</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><code>timestamp</code></td><td>触发时间戳（秒）</td><td><code>1700000100</code></td></tr>
+    <tr><td><code>type</code></td><td>消息类型</td><td><code>2</code>（DELAY）</td></tr>
+    <tr><td><code>expire</code></td><td>过期时间</td><td><code>1700086500</code></td></tr>
+    <tr><td><code>times</code></td><td>最大循环次数</td><td><code>10</code></td></tr>
+    <tr><td><code>timed</code></td><td>已执行次数</td><td><code>3</code></td></tr>
+    <tr><td><code>interval</code></td><td>循环间隔</td><td><code>3600</code></td></tr>
+    <tr><td><code>uuid</code></td><td>唯一标识</td><td><code>uuid-xxxx</code></td></tr>
+    <tr><td><code>segmentNum</code></td><td>分片总数</td><td><code>3</code>（大消息时）</td></tr>
+    <tr><td><code>segmentIndex</code></td><td>当前分片索引</td><td><code>0</code>（基数 10000）</td></tr>
+  </tbody>
+</table>
+
+<h3>9.2 InternalValue 编码</h3>
+
+<p>消息体使用 JSON 序列化，字段名缩写以节省存储空间：</p>
+
+<table>
+  <thead>
+    <tr><th>缩写字段</th><th>原始字段</th><th>说明</th><th>示例</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><code>"a"</code></td><td>topic</td><td>目标 Topic</td><td><code>"order_timeout_topic"</code></td></tr>
+    <tr><td><code>"b"</code></td><td>body</td><td>消息体</td><td><code>"{\"orderId\":123}"</code></td></tr>
+    <tr><td><code>"c"</code></td><td>createTime</td><td>创建时间</td><td><code>1700000000</code></td></tr>
+    <tr><td><code>"d"</code></td><td>tags</td><td>消息标签</td><td><code>"tagA"</code></td></tr>
+    <tr><td><code>"e"</code></td><td>properties</td><td>属性键值对</td><td><code>{"key1": "val1"}</code></td></tr>
+  </tbody>
+</table>
+
+<h3>9.3 取消消息体（CancelWrap）</h3>
+
+<pre><code>{
+  "uniqDelayMsgId": "原消息的唯一ID",
+  "topic": "原消息的目标Topic"
+}</code></pre>
+
+<div class="page-break"></div>
+
+<h2>10. 关键设计细节</h2>
+
+<h3>10.1 时间戳作为隐式状态</h3>
+
+<p>Chronos 不维护每条消息的"已发送/未发送"状态，而是使用 <code>seekTimestamp</code> 作为分界线：</p>
+
+<div class="mermaid">
+graph LR
+  A["已删除<br/>&lt; T - 6h"] --> B["已处理，待删除<br/>T - 6h ~ T"]
+  B --> C["待处理<br/>&gt; T"]
+  C -.->|"seekTimestamp"| C
+
+  style A fill:#bdc3c7,color:#333,stroke:none
+  style B fill:#f39c12,color:#fff,stroke:none
+  style C fill:#2ecc71,color:#fff,stroke:none
+</div>
+
+<p><strong>优点</strong>：避免频繁更新状态带来的写放大。</p>
+
+<h3>10.2 锁机制保证一致性</h3>
+
+<p><code>Batcher.lock</code> 同时保护：</p>
+<ul>
+  <li>消息写入 RocksDB</li>
+  <li>seekTimestamp 递增</li>
+  <li>直投模式判断</li>
+</ul>
+<p>确保"判断是否写入"和"seekTimestamp 递增"不会交错执行，避免消息丢失或重复。</p>
+
+<h3>10.3 并发控制全景</h3>
+
+<table>
+  <thead>
+    <tr><th>机制</th><th>保护对象</th><th>所在组件</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><code>volatile</code></td><td>seekTimestamp、zkSeekTimestamp、Worker 停止标志</td><td>MetaService、各 Worker</td></tr>
+    <tr><td><code>ReentrantLock</code></td><td>WriteBatch、seekTimestamp 递增、直投判断</td><td>Batcher</td></tr>
+    <tr><td><code>BlockingQueue</code></td><td>直投消息缓冲（容量 5,000）</td><td>MqPullService</td></tr>
+    <tr><td><code>ConcurrentHashMap</code></td><td>ZK 消费位点缓存</td><td>MetaService</td></tr>
+    <tr><td><code>CountDownLatch</code></td><td>主线程阻塞、Worker 优雅关闭</td><td>ChronosStartup、PushWorker</td></tr>
+    <tr><td>双重检查锁</td><td>单例初始化</td><td>PullWorker、PushWorker、Batcher 等</td></tr>
+  </tbody>
+</table>
+
+<h3>10.4 循环消息处理</h3>
+
+<pre><code>// MqPushService.java - 循环消息自动续期
+if (internalKey.getType() == MsgTypes.LOOP_DELAY.getValue()
+        || internalKey.getType() == MsgTypes.LOOP_EXPONENT_DELAY.getValue()) {
+    // 计算下一次触发时间
+    final InternalKey nextInternalKey = new InternalKey(internalKey).nextUniqDelayMsgId();
+    if (!KeyUtils.isInvalidMsg(nextInternalKey)) {
+        // 写入下一周期的消息
+        batcher.putToDefaultCF(nextInternalKey.genUniqDelayMsgId(), it.value(), ...);
+    }
+}</code></pre>
+
+<h2>11. RocksDB 存储参数全览</h2>
+
+<div class="info-box">
+  各优化机制的详细原理和代码分析见第 6 章「性能优化策略」。本节汇总所有 RocksDB 配置参数。
+</div>
+
+<h3>11.1 DBOptions 参数（<code>OptionsConfig.java</code>）</h3>
+
+<table>
+  <thead>
+    <tr><th>参数</th><th>值</th><th>说明</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><code>maxBackgroundFlushes</code></td><td>10</td><td>后台 memtable flush 线程数</td></tr>
+    <tr><td><code>maxBackgroundCompactions</code></td><td>35</td><td>后台 compaction 线程数</td></tr>
+    <tr><td><code>baseBackgroundCompactions</code></td><td>5</td><td>基础 compaction 线程数</td></tr>
+    <tr><td><code>maxSubcompactions</code></td><td>10</td><td>单次 compaction 内部的并行子任务数</td></tr>
+    <tr><td><code>maxOpenFiles</code></td><td>2,048</td><td>最大打开 SST 文件句柄数</td></tr>
+    <tr><td><code>rowCache</code></td><td>1,024 MB (16 shards)</td><td>LRU 行级缓存，见 6.3 节</td></tr>
+  </tbody>
+</table>
+
+<h3>11.2 ColumnFamilyOptions 参数</h3>
+
+<table>
+  <thead>
+    <tr><th>参数</th><th>值</th><th>说明</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><code>writeBufferSize</code></td><td>128 MB</td><td>单个 memtable 大小，写满后触发 flush</td></tr>
+    <tr><td><code>maxWriteBufferNumber</code></td><td>10</td><td>最大未 flush 的 memtable 数量</td></tr>
+    <tr><td><code>level0SlowdownWritesTrigger</code></td><td>30</td><td>L0 文件数达到此值时写入减速，见 6.7 节</td></tr>
+    <tr><td><code>level0StopWritesTrigger</code></td><td>50</td><td>L0 文件数达到此值时停止写入，见 6.7 节</td></tr>
+    <tr><td><code>targetFileSizeBase</code></td><td>128 MB</td><td>L1-L6 层单个 SST 文件大小</td></tr>
+    <tr><td><code>maxBytesForLevelBase</code></td><td>512 MB</td><td>L1 层数据总量上限，超过触发 compaction</td></tr>
+    <tr><td><code>compressionPerLevel</code></td><td>NO/NO/LZ4/LZ4/LZ4/ZSTD/ZSTD</td><td>分层压缩策略，见 6.2 节</td></tr>
+    <tr><td><code>prefixExtractor</code></td><td>FixedLength(10)</td><td>10 字节前缀提取，恰好覆盖秒级时间戳</td></tr>
+    <tr><td><code>optimizeFiltersForHits</code></td><td>true</td><td>优化正向查询的 bloom filter 性能</td></tr>
+  </tbody>
+</table>
+
+<h3>11.3 BlockBasedTableConfig 参数</h3>
+
+<table>
+  <thead>
+    <tr><th>参数</th><th>值</th><th>说明</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><code>filter</code></td><td>BloomFilter</td><td>启用布隆过滤器，见 6.4 节</td></tr>
+    <tr><td><code>cacheIndexAndFilterBlocks</code></td><td>true</td><td>index 和 filter 放入 Block Cache</td></tr>
+    <tr><td><code>pinL0FilterAndIndexBlocksInCache</code></td><td>true</td><td>L0 的 filter 常驻内存不淘汰</td></tr>
+  </tbody>
+</table>
+
+<h3>11.4 ReadOptions / WriteOptions</h3>
+
+<table>
+  <thead>
+    <tr><th>选项</th><th>值</th><th>说明</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><code>prefixSameAsStart</code></td><td>true</td><td>seek 时只扫描相同前缀的 key，配合 10 字节前缀提取器使用</td></tr>
+    <tr><td><code>WRITE_OPTIONS_SYNC.sync</code></td><td>true</td><td>同步写，fsync 保证持久化后才返回</td></tr>
+    <tr><td><code>WRITE_OPTIONS_ASYNC.sync</code></td><td>false</td><td>异步写，不等 fsync，吞吐更高但可能丢数据</td></tr>
+  </tbody>
+</table>
+
+<p>前缀长度设为 10 字节恰好覆盖秒级时间戳（如 <code>1700000100</code>），配合 <code>prefixSameAsStart</code> 读选项，使 <code>seek()</code> 操作高效定位到特定秒的消息。</p>
+
+<h2>12. 监控指标体系</h2>
+
+<h3>12.1 指标列表</h3>
+
+<p>Chronos 通过 <code>MetricService</code> 上报以下指标，每 10 秒采集一次：</p>
+
+<table>
+  <thead>
+    <tr><th>指标名</th><th>类型</th><th>维度</th><th>说明</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><code>chronos.pull.qps</code></td><td>Rate</td><td>topic, action, type, result</td><td>消息拉取速率</td></tr>
+    <tr><td><code>chronos.write.qps</code></td><td>Rate</td><td>topic, action, type, to, result</td><td>RocksDB 写入速率</td></tr>
+    <tr><td><code>chronos.write.split.qps</code></td><td>Rate</td><td>topic, action, type</td><td>大消息分片写入速率</td></tr>
+    <tr><td><code>chronos.push.qps</code></td><td>Rate</td><td>topic, type, from, result</td><td>消息推送速率</td></tr>
+    <tr><td><code>chronos.push.merge.qps</code></td><td>Rate</td><td>topic</td><td>分片消息合并速率</td></tr>
+    <tr><td><code>chronos.push.latency.us</code></td><td>Percentile</td><td>topic</td><td>推送延迟（P50/P75/P95/P99/P100）</td></tr>
+    <tr><td><code>chronos.seek.latency.sec</code></td><td>Percentile</td><td>role</td><td>seekTimestamp 与当前时间差值</td></tr>
+    <tr><td><code>chronos.msg.size</code></td><td>Percentile</td><td>topic</td><td>消息体大小分布</td></tr>
+  </tbody>
+</table>
+
+<h3>12.2 关键维度枚举</h3>
+
+<ul>
+  <li><strong>MetricMsgAction</strong>：<code>ADD</code>、<code>CANCEL</code>、<code>UNKNOWN</code></li>
+  <li><strong>MetricMsgType</strong>：<code>DELAY</code>、<code>LOOP_DELAY</code>、<code>LOOP_EXPONENT_DELAY</code>、<code>UNKNOWN</code></li>
+  <li><strong>MetricMsgToOrFrom</strong>：<code>DB</code>（从 RocksDB）、<code>SEND</code>（直投）、<code>UNKNOWN</code></li>
+  <li><strong>MetricPushMsgResult</strong>：<code>OK</code>、<code>FAIL</code></li>
+</ul>
+
+<p>指标写入 <code>logs/metric.log</code>，通过异步 Appender 输出，每小时滚动，保留 1 天。可对接外部监控系统采集。</p>
+
+<div class="page-break"></div>
+
+<h2>13. 备份与恢复</h2>
+
+<p>通过 RocksDB 的 <code>BackupEngine</code> 实现增量备份（<code>BackupDB.java</code>）：</p>
+
+<div class="mermaid">
+flowchart LR
+  subgraph 备份流程
+    direction TB
+    B1["检查 backuping 标志"] --> B2["创建 BackupEngine"]
+    B2 --> B3["对 RocksDB 创建快照"]
+    B3 --> B4["写入 dbPathBackup"]
+  end
+
+  subgraph 恢复流程
+    direction TB
+    R1["检查 restoring 标志"] --> R2["从最新备份恢复"]
+    R2 --> R3["恢复到 dbPathRestore"]
+    R3 --> R4["保留 WAL 日志"]
+  end
+
+  style B3 fill:#3498db,color:#fff,stroke:none
+  style R2 fill:#2ecc71,color:#fff,stroke:none
+</div>
+
+<p>触发方式：<code>GET http://&lt;host&gt;:2222/chronos/backup</code></p>
+
+<h2>14. HTTP 管理接口</h2>
+
+<p>Chronos 内嵌 Netty HTTP Server（端口 2222），提供运维管理能力：</p>
+
+<table>
+  <thead>
+    <tr><th>端点</th><th>方法</th><th>说明</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><code>/chronos/backup</code></td><td>GET</td><td>触发 RocksDB 备份与恢复</td></tr>
+  </tbody>
+</table>
+
+<div class="info-box">
+  <strong>Netty 线程模型：</strong>
+  <ul>
+    <li>Boss Group：1 线程（接受连接）</li>
+    <li>Worker Group：CPU 核心数个线程（处理请求）</li>
+  </ul>
+</div>
+
+<h2>15. 日志分类体系</h2>
+
+<p>Chronos 将不同类型的日志输出到独立文件，便于故障排查：</p>
+
+<table>
+  <thead>
+    <tr><th>日志文件</th><th>内容</th><th>滚动策略</th><th>保留时间</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><code>logs/carrera.log</code></td><td>主应用日志</td><td>每小时</td><td>默认</td></tr>
+    <tr><td><code>logs/error.log</code></td><td>ERROR/WARN 级别</td><td>每天</td><td>1 天</td></tr>
+    <tr><td><code>logs/switch.log</code></td><td>Master/Backup 状态切换</td><td>每小时</td><td>30 天</td></tr>
+    <tr><td><code>logs/metric.log</code></td><td>监控指标输出</td><td>每小时</td><td>1 天</td></tr>
+    <tr><td><code>logs/backupRestore.log</code></td><td>备份恢复操作</td><td>每小时</td><td>30 天</td></tr>
+  </tbody>
+</table>
+
+<p>日志级别可通过环境变量 <code>LOG_CARRERA_LEVEL</code> 动态调整。</p>
+
+<h2>16. 错误处理与重试</h2>
+
+<h3>16.1 各层级重试策略</h3>
+
+<table>
+  <thead>
+    <tr><th>层级</th><th>错误场景</th><th>重试策略</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>Pull 层</td><td>JSON 解析失败</td><td>跳过该消息，记录错误日志，ACK 该消息</td></tr>
+    <tr><td>Pull 层</td><td>网络超时/空响应</td><td>sleep 500ms 后重试</td></tr>
+    <tr><td>Write 层</td><td>RocksDB 写入失败</td><td>sleep 200ms 后重试</td></tr>
+    <tr><td>Push 层</td><td>发送到目标 Topic 失败</td><td>客户端重试 2 次，超时 3000ms</td></tr>
+    <tr><td>Push 层</td><td>线程池队列满</td><td>阻塞等待（blocking put），不丢弃</td></tr>
+    <tr><td>ZK 层</td><td>ZK 连接失败</td><td>指数退避重试（10ms~1000ms，最多 5 次）</td></tr>
+  </tbody>
+</table>
+
+<h3>16.2 消息不丢保障</h3>
+
+<div class="info-box">
+  <strong>从 Inner Topic 到目标 Topic 的可靠性保障链：</strong>
+  <ol>
+    <li>Inner Topic 持久化保障消息源不丢</li>
+    <li>消费失败的消息不 ACK，由 MQ 重投</li>
+    <li>RocksDB 同步写入（fsync=true），保障写入持久化</li>
+    <li>Push 失败不会递增 seekTimestamp，下次重新扫描</li>
+    <li>关闭时上传最终 offset 到 ZK，避免重启后重复消费</li>
+  </ol>
+</div>
+
+<div class="page-break"></div>
+
+<h2>17. 注意事项与限制</h2>
+
+<h3>17.1 消息投递语义</h3>
+
+<table>
+  <thead>
+    <tr><th>语义</th><th>支持情况</th><th>说明</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>At-Least-Once</td><td style="color:#27ae60;font-weight:bold;">&#10004; 支持</td><td>可能重复投递</td></tr>
+    <tr><td>Exactly-Once</td><td style="color:#e74c3c;font-weight:bold;">&#10008; 不支持</td><td>业务需自行实现幂等</td></tr>
+  </tbody>
+</table>
+
+<div class="warn-box">
+  <strong>重复投递场景：</strong>
+  <ul>
+    <li>消息发送成功，但 Chronos 在 seekTimestamp++ 之前崩溃</li>
+    <li>重启后从上次 seekTimestamp 重新扫描，导致重复发送</li>
+  </ul>
+  <strong>建议</strong>：业务消费端必须实现幂等处理
+</div>
+
+<h3>17.2 延时精度</h3>
+<ul>
+  <li>时间精度：<strong>秒级</strong>（seekTimestamp 以秒为单位递增）</li>
+  <li>扫描间隔：取决于处理速度，通常 &lt; 1 秒</li>
+  <li>不适合毫秒级精度要求的场景</li>
+</ul>
+
+<h3>17.3 适用场景</h3>
+
+<table>
+  <thead>
+    <tr><th>场景</th><th>是否适合</th><th>说明</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>长延时（小时~天级）</td><td style="color:#27ae60;font-weight:bold;">&#10004; 非常适合</td><td>核心设计目标</td></tr>
+    <tr><td>需要取消延时消息</td><td style="color:#27ae60;font-weight:bold;">&#10004; 非常适合</td><td>墓碑机制支持</td></tr>
+    <tr><td>循环/周期性任务</td><td style="color:#27ae60;font-weight:bold;">&#10004; 适合</td><td>内置 LOOP_DELAY 支持</td></tr>
+    <tr><td>退避重试</td><td style="color:#27ae60;font-weight:bold;">&#10004; 适合</td><td>LOOP_EXPONENT_DELAY</td></tr>
+    <tr><td>毫秒级延时</td><td style="color:#e74c3c;font-weight:bold;">&#10008; 不适合</td><td>仅支持秒级精度</td></tr>
+    <tr><td>超高吞吐（百万级/秒）</td><td style="color:#f39c12;font-weight:bold;">&#9888; 需评估</td><td>RocksDB 写入有瓶颈</td></tr>
+  </tbody>
+</table>
+
+<h3>17.4 容量规划</h3>
+
+<table>
+  <thead>
+    <tr><th>组件</th><th>存储内容</th><th>容量考虑</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>RocketMQ Inner Topic</td><td>原始延时消息</td><td>根据消息量和保留时间规划</td></tr>
+    <tr><td>RocksDB</td><td>时间索引 + 消息体</td><td>本地磁盘容量，保留 6 小时数据</td></tr>
+    <tr><td>ZooKeeper</td><td>元数据</td><td>seekTimestamp、offset，数据量小</td></tr>
+  </tbody>
+</table>
+
+<h3>17.5 消息取消限制</h3>
+<ul>
+  <li>只能取消<strong>尚未投递</strong>的消息</li>
+  <li>取消消息需要知道原消息的 <code>uniqDelayMsgId</code></li>
+  <li>循环消息取消后，后续所有周期都会被取消</li>
+</ul>
+
+<h3>17.6 运维注意事项</h3>
+
+<ol>
+  <li><strong>监控指标</strong>
+    <ul>
+      <li><code>seekTimestamp</code> 与当前时间的差值（延迟监控，正常应 &lt; 1s）</li>
+      <li>RocksDB 磁盘使用量</li>
+      <li>消息投递成功率</li>
+      <li>Master/Backup 状态</li>
+    </ul>
+  </li>
+  <li><strong>故障排查</strong>
+    <ul>
+      <li>检查 ZK 连接状态</li>
+      <li>检查 Master/Backup 状态</li>
+      <li>检查 seekTimestamp 是否正常递增</li>
+      <li>检查 RocksDB 是否有写入阻塞（level0 文件数）</li>
+    </ul>
+  </li>
+  <li><strong>扩容/缩容</strong>
+    <ul>
+      <li>新增节点：配置新的 innerGroup，自动从 Inner Topic 消费</li>
+      <li>缩容：确保剩余节点能承担流量后再下线</li>
+    </ul>
+  </li>
+</ol>
+
+<h2>18. 配置参考</h2>
+
+<pre><code># chronos.yaml 关键配置
+clusterName: production
+groupName: group_0
+standAlone: false          # 是否单机模式
+
+dbConfig:
+  dbPath: "/data/chronos/rocksdb"
+  seekTimestampPath: "/data/chronos/seektimestamp"
+  # RocksDB 性能调优
+  maxBackgroundFlushes: 10
+  maxBackgroundCompactions: 35
+  writeBufferSize: 128      # MB
+  maxWriteBufferNumber: 10
+  level0SlowdownWritesTrigger: 30
+  level0StopWritesTrigger: 50
+
+pullConfig:
+  innerGroup: cg_chronos_inner_0   # 每个节点配置不同！
+  innerTopic: R_chronos_inner_0
+  threadNum: 10
+  pullBatchItemNum: 10000
+  msgByteBaseLen: 1000      # 大消息分片阈值
+
+pushConfig:
+  pproxyAddrs:
+    - pproxy1:9613
+    - pproxy2:9613
+  batchSendThreadNum: 50
+
+deleteConfig:
+  saveHours: 6              # 数据保留时间
+
+zkConfig:
+  zkAddrs: "zk1:2181,zk2:2181,zk3:2181"
+  masterPathPrefix: "/chronos/master"
+  metaPathPrefix: "/chronos/meta"</code></pre>
+
+<div class="page-break"></div>
+
+<h2>19. 架构优缺点总结</h2>
+
+<h3>优点</h3>
+
+<table>
+  <thead>
+    <tr><th>优点</th><th>说明</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><strong>高可用</strong></td><td>多副本 + 自动 Master 切换，故障秒级恢复</td></tr>
+    <tr><td><strong>高性能</strong></td><td>RocksDB 本地存储 + 批量处理 + seek 定位</td></tr>
+    <tr><td><strong>数据可靠</strong></td><td>消息持久化在 RocketMQ，不依赖单点</td></tr>
+    <tr><td><strong>灵活取消</strong></td><td>墓碑机制支持消息取消，原生延时难以实现</td></tr>
+    <tr><td><strong>任意延时</strong></td><td>不受固定延时级别限制</td></tr>
+    <tr><td><strong>设计简洁</strong></td><td>时间戳隐式状态，避免复杂的状态管理</td></tr>
+  </tbody>
+</table>
+
+<h3>缺点/限制</h3>
+
+<table>
+  <thead>
+    <tr><th>缺点</th><th>说明</th><th>应对方案</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><strong>非 Exactly-Once</strong></td><td>可能重复投递</td><td>业务实现幂等</td></tr>
+    <tr><td><strong>秒级精度</strong></td><td>不支持毫秒级延时</td><td>使用原生延时队列</td></tr>
+    <tr><td><strong>存储冗余</strong></td><td>每个节点全量存储</td><td>合理规划磁盘容量</td></tr>
+    <tr><td><strong>取消限制</strong></td><td>只能取消未投递的消息</td><td>业务侧做好状态管理</td></tr>
+  </tbody>
+</table>
+
+<h2>20. 与其他方案对比</h2>
+
+<div class="warn-box">
+  <strong>注意</strong>：RocketMQ 4.x 和 5.x 的延时消息能力差异较大，需分开对比。
+</div>
+
+<h3>RocketMQ 4.x 延时</h3>
+<p>仅支持 <strong>18 个固定延时级别</strong>（1s/5s/10s/30s/1m/2m/3m/4m/5m/6m/7m/8m/9m/10m/20m/30m/1h/2h）。</p>
+<p>实现机制：消息写入 <code>SCHEDULE_TOPIC_XXXX</code> 内部 Topic，按 delayLevel 分 Queue 存储，<code>ScheduleMessageService</code> 定时扫描到期后重投。</p>
+
+<h3>RocketMQ 5.x 延时</h3>
+<p>支持<strong>任意延时时间</strong>（可指定精确投递时间戳，默认最大 24h，可配置延长）。</p>
+<p>实现机制：引入 <strong>TimerWheel + TimerLog</strong> 时间轮架构，Broker 内部基于时间轮调度，精度可达秒级。</p>
+
+<h3>对比表</h3>
+
+<table>
+  <thead>
+    <tr><th>特性</th><th>Chronos</th><th>RocketMQ 4.x</th><th>RocketMQ 5.x</th><th>Redis 延时队列</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>延时精度</td><td>秒级</td><td>固定 18 个级别</td><td>秒级（可指定时间戳）</td><td>毫秒级</td></tr>
+    <tr><td>任意延时</td><td style="color:#27ae60;font-weight:bold;">&#10004;</td><td style="color:#e74c3c;font-weight:bold;">&#10008;</td><td style="color:#27ae60;font-weight:bold;">&#10004;</td><td style="color:#27ae60;font-weight:bold;">&#10004;</td></tr>
+    <tr><td>最大延时</td><td>无限制</td><td>2h（最高级别）</td><td>默认 24h（可配置）</td><td>无限制</td></tr>
+    <tr><td>消息取消</td><td style="color:#27ae60;font-weight:bold;">&#10004;</td><td style="color:#e74c3c;font-weight:bold;">&#10008;</td><td style="color:#e74c3c;font-weight:bold;">&#10008;</td><td style="color:#27ae60;font-weight:bold;">&#10004;</td></tr>
+    <tr><td>循环/退避投递</td><td style="color:#27ae60;font-weight:bold;">&#10004; 内置</td><td style="color:#e74c3c;font-weight:bold;">&#10008;</td><td style="color:#e74c3c;font-weight:bold;">&#10008;</td><td>需业务实现</td></tr>
+    <tr><td>持久化</td><td style="color:#27ae60;font-weight:bold;">&#10004;</td><td style="color:#27ae60;font-weight:bold;">&#10004;</td><td style="color:#27ae60;font-weight:bold;">&#10004;</td><td>需配置</td></tr>
+    <tr><td>高可用</td><td style="color:#27ae60;font-weight:bold;">&#10004;</td><td style="color:#27ae60;font-weight:bold;">&#10004;</td><td style="color:#27ae60;font-weight:bold;">&#10004;</td><td>需集群</td></tr>
+    <tr><td>长延时支持</td><td style="color:#27ae60;font-weight:bold;">&#10004; 优秀</td><td style="color:#e74c3c;font-weight:bold;">&#10008; 最长2h</td><td style="color:#f39c12;font-weight:bold;">&#9888; 受配置限制</td><td style="color:#f39c12;font-weight:bold;">&#9888; 内存压力</td></tr>
+    <tr><td>运维复杂度</td><td>中（独立服务）</td><td>低（Broker 内置）</td><td>低（Broker 内置）</td><td>中</td></tr>
+    <tr><td>额外依赖</td><td>RocksDB + ZK</td><td>无</td><td>无</td><td>Redis 集群</td></tr>
+  </tbody>
+</table>
+
+<h3>Chronos 的差异化价值</h3>
+
+<div class="info-box">
+  在 RocketMQ 5.x 已支持任意延时的情况下，Chronos 仍有以下独特优势：
+  <ul>
+    <li><strong>消息取消</strong>：墓碑机制支持取消未投递的延时消息，RocketMQ 5.x 仍不支持</li>
+    <li><strong>循环投递</strong>：内置 LOOP_DELAY / LOOP_EXPONENT_DELAY，无需业务侧重复发送</li>
+    <li><strong>不受 Broker 版本约束</strong>：基于 RocketMQ 4.x 即可获得任意延时能力，无需升级到 5.x</li>
+  </ul>
+</div>
+
+<hr class="section-divider">
+
+<h2>21. TPS 提升方案</h2>
+
+<p>当前 Chronos 单 Group 的 TPS 瓶颈在 <strong>10,000 ~ 30,000 msg/s</strong> 左右，主要受三个瓶颈制约：</p>
+
+<table>
+  <thead>
+    <tr><th>瓶颈</th><th>根因</th><th>影响占比</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>单线程顺序扫描</td><td>PushWorker 只有 1 个线程，循环调用 <code>pullFromDefaultCFAndPush()</code></td><td>~15%</td></tr>
+    <tr><td style="color:#e74c3c;font-weight:bold;">发送背压阻塞扫描</td><td><code>CountDownLatch.await()</code> 等待所有消息发送完成后才能扫描下一批</td><td style="color:#e74c3c;font-weight:bold;">~78%</td></tr>
+    <tr><td>seekTimestamp 持久化开销</td><td>每次递增都加锁 + 写文件，形成串行瓶颈</td><td>~7%</td></tr>
+  </tbody>
+</table>
+
+<p>以下五个方案分别从不同维度突破这些瓶颈。</p>
+
+<h3>21.1 方案一：扫描与发送解耦</h3>
+
+<h4>当前问题</h4>
+
+<p>扫描线程在调用 <code>sendConcurrent()</code> 后，通过 <code>CountDownLatch.await()</code> <strong>同步阻塞等待</strong>所有消息发送完成，才开始扫描下一个时间戳：</p>
+
+<pre><code>// MqPushService.java - 当前的同步阻塞模式
+private void sendConcurrent(List&lt;DelayMessage&gt; msgs) {
+    CountDownLatch cdl = new CountDownLatch(msgs.size());
+    for (DelayMessage msg : msgs) {
+        pushThreadPool.submit(() -&gt; {
+            send(msg);       // 网络发送，耗时 1~5ms
+            cdl.countDown();
+        });
+    }
+    cdl.await();  // ← 扫描线程在这里阻塞，等所有消息发完
+}</code></pre>
+
+<div class="warn-box">
+  假设一个时间戳有 1000 条消息，50 个发送线程，每条发送 2ms：
+  <ul>
+    <li>发送总耗时 = 1000 / 50 × 2ms = <strong>40ms</strong></li>
+    <li>扫描 1000 条消息耗时 = 1000 × 12μs ≈ <strong>12ms</strong></li>
+    <li>扫描线程有 40ms 在空等，<strong>利用率只有 23%</strong></li>
+  </ul>
+</div>
+
+<h4>改进方案</h4>
+
+<p>将扫描和发送拆成<strong>两个独立阶段</strong>，通过一个有界阻塞队列连接：</p>
+
+<div class="mermaid">
+flowchart LR
+  A["RocksDB Iterator<br/>扫描线程"] -->|"put()"| B["有界阻塞队列<br/>(容量 10000)"]
+  B -->|"take()"| C["发送线程池<br/>(50线程)"]
+  C --> D["PProxy → 目标Topic"]
+  A -->|"扫描完一个时间戳"| E["seekTimestamp++<br/>不等发送完成"]
+</div>
+
+<p><strong>核心改动</strong>：去掉 <code>CountDownLatch.await()</code>，扫描线程只负责从 RocksDB 读取消息放入队列，发送线程池异步消费队列。</p>
+
+<h4>需要注意的问题</h4>
+<ul>
+  <li><strong>背压控制</strong>：队列满时扫描线程自然阻塞（<code>BlockingQueue.put()</code>），防止内存溢出</li>
+  <li><strong>seekTimestamp 递增时机</strong>：需要确认当前时间戳的所有消息都已入队后才递增</li>
+  <li><strong>错误处理</strong>：发送失败的消息需要有重试机制，不能因为解耦而丢消息</li>
+</ul>
+
+<div class="info-box">
+  <strong>预期效果</strong>：扫描线程利用率从 23% 提升到接近 100%，<strong>整体 TPS 提升 3~4 倍</strong>。
+</div>
+
+<h3>21.2 方案二：扫描并行化</h3>
+
+<h4>当前问题</h4>
+
+<p>PushWorker 只有 <strong>1 个线程</strong>在循环调用 <code>pullFromDefaultCFAndPush()</code>：</p>
+
+<pre><code>// PushWorker.java - 单线程循环
+public void run() {
+    while (!shouldStop) {
+        pushService.pullFromDefaultCFAndPush();  // 一次处理一个时间戳
+    }
+}</code></pre>
+
+<p>RocksDB 的 <code>prefixSameAsStart</code> 设置使得每次 <code>seek()</code> 只扫描<strong>一个时间戳</strong>（10 字节前缀），然后 <code>seekTimestamp++</code>。多个时间戳只能串行处理。</p>
+
+<h4>改进方案</h4>
+
+<p>利用 RocksDB Key 的时间戳前缀天然分片特性，<strong>按时间戳并行扫描</strong>：</p>
+
+<div class="mermaid">
+flowchart TB
+  S["seekTimestamp=100, 当前时间=105<br/>积压 5 个时间戳"]
+  S --> T1["线程1: 扫描 T=100<br/>(独立 Iterator)"]
+  S --> T2["线程2: 扫描 T=101<br/>(独立 Iterator)"]
+  S --> T3["线程3: 扫描 T=102<br/>(独立 Iterator)"]
+  T1 --> P["共享发送线程池"]
+  T2 --> P
+  T3 --> P
+  P --> R["PProxy → 目标 Topic"]
+</div>
+
+<p>每个时间戳分配一个独立的 RocksDB Iterator 和扫描线程，各自独立处理。</p>
+
+<h4>为什么可以安全并行</h4>
+
+<p><strong>墓碑消息和被取消的消息在同一个时间戳内。</strong> <code>cloneTombstoneInternalKey()</code> 方法复制了原消息的完整 InternalKey，只将 type 改为 TOMBSTONE（0）：</p>
+
+<pre><code>// InternalKey.java:99-103
+public InternalKey cloneTombstoneInternalKey() {
+    InternalKey tombstoneKey = new InternalKey(this);  // 复制所有字段，包括 timestamp
+    tombstoneKey.setType(MsgTypes.TOMBSTONE.getValue()); // 只改 type 为 0
+    return tombstoneKey;
+}</code></pre>
+
+<p>由于 type=0（TOMBSTONE）&lt; type=2/3/4（DELAY/LOOP），在 RocksDB 的字典序排列中，<strong>墓碑消息永远排在同一时间戳的目标消息之前</strong>。因此：</p>
+
+<ul>
+  <li>每个时间戳内的 <code>needCancelMap</code> 是独立的，不需要跨时间戳共享</li>
+  <li>扫描线程先遇到墓碑记录，再遇到被取消的消息，顺序天然正确</li>
+  <li>不同时间戳之间没有墓碑依赖关系，可以安全并行</li>
+</ul>
+
+<h4>并行度控制</h4>
+<ul>
+  <li>并行窗口 = <code>当前时间 - seekTimestamp</code>，通常积压时才需要并行</li>
+  <li>正常情况下 seekTimestamp 接近当前时间，自动退化为单线程</li>
+  <li>可配置最大并行度（如 4~8 个线程），避免 RocksDB 并发读压力过大</li>
+</ul>
+
+<div class="info-box">
+  <strong>预期效果</strong>：积压追赶速度提升 <strong>N 倍</strong>（N = 并行线程数），正常运行时无额外开销。
+</div>
+
+<h3>21.3 方案三：增加发送线程数</h3>
+
+<h4>当前问题</h4>
+
+<p>发送线程池固定 50 个线程（<code>batchSendThreadNum = 50</code>），PProxy 连接池固定 100 个连接（<code>poolSize = 100</code>）。当消息量大时，50 个线程成为发送瓶颈。</p>
+
+<h4>改进方案</h4>
+
+<p>这是最简单的配置级优化，不需要修改代码：</p>
+
+<pre><code># chronos.yaml - 调整前
+pushConfig:
+  batchSendThreadNum: 50
+  poolSize: 100
+
+# chronos.yaml - 调整后
+pushConfig:
+  batchSendThreadNum: 200
+  poolSize: 300</code></pre>
+
+<h4>调整依据</h4>
+
+<table>
+  <thead>
+    <tr><th>参数</th><th>调整前</th><th>调整后</th><th>依据</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><code>batchSendThreadNum</code></td><td>50</td><td>200</td><td>发送是 IO 密集型（网络等待），线程数可以远超 CPU 核心数</td></tr>
+    <tr><td><code>poolSize</code></td><td>100</td><td>300</td><td>连接池需要 ≥ 线程数，确保每个线程都能获取连接</td></tr>
+  </tbody>
+</table>
+
+<h4>注意事项</h4>
+<ul>
+  <li><strong>PProxy 承压</strong>：需要确认 PProxy 能承受 200+ 并发连接</li>
+  <li><strong>网络带宽</strong>：线程增加后网络吞吐成为新瓶颈，需监控网卡利用率</li>
+  <li><strong>GC 压力</strong>：更多线程意味着更多对象分配，关注 JVM GC 情况</li>
+  <li><strong>递减收益</strong>：线程数超过一定阈值后，上下文切换开销会抵消并行收益</li>
+</ul>
+
+<div class="info-box">
+  <strong>预期效果</strong>：理论上发送吞吐量提升 <strong>2~4 倍</strong>（从 50 线程到 200 线程），但实际受 PProxy 和网络限制。
+</div>
+
+<h3>21.4 方案四：多 Group 数据分片</h3>
+
+<h4>当前问题</h4>
+
+<p>单个 Chronos Group 所有消息共享一个 RocksDB 实例、一个扫描线程、一个发送线程池。无论怎么优化单 Group 内部，都有单机瓶颈。</p>
+
+<h4>改进方案</h4>
+
+<p>在 PProxy 层按 Topic 或 Hash 将消息路由到不同的 Chronos Group，实现<strong>水平扩展</strong>：</p>
+
+<div class="mermaid">
+flowchart TB
+  P["PProxy（路由层）<br/>按 Topic hash 分片"]
+  P -->|"hash % 3 = 0"| G0["Group 0<br/>Master + 2 Backup<br/>独立 RocksDB + Inner Topic"]
+  P -->|"hash % 3 = 1"| G1["Group 1<br/>Master + 2 Backup<br/>独立 RocksDB + Inner Topic"]
+  P -->|"hash % 3 = 2"| G2["Group 2<br/>Master + 2 Backup<br/>独立 RocksDB + Inner Topic"]
+  G0 --> T0["目标 Topic"]
+  G1 --> T1["目标 Topic"]
+  G2 --> T2["目标 Topic"]
+</div>
+
+<h4>关键设计</h4>
+
+<table>
+  <thead>
+    <tr><th>设计点</th><th>方案</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>路由策略</td><td>PProxy 按 Topic 名 hash 取模，同一 Topic 的消息路由到同一 Group</td></tr>
+    <tr><td>Inner Topic</td><td>每个 Group 使用独立的 Inner Topic，互不干扰</td></tr>
+    <tr><td>消费组</td><td>每个 Group 内各节点使用独立消费组（现有设计）</td></tr>
+    <tr><td>墓碑消息</td><td>取消请求必须路由到与原消息相同的 Group（按原消息 Topic hash）</td></tr>
+    <tr><td>扩缩容</td><td>增加 Group 数需要数据迁移或等待旧 Group 消息自然过期</td></tr>
+  </tbody>
+</table>
+
+<h4>实施步骤</h4>
+<ol>
+  <li><strong>PProxy 改造</strong>：增加延时消息路由逻辑，按 Topic hash 选择目标 Inner Topic</li>
+  <li><strong>部署新 Group</strong>：每个 Group 独立的 Inner Topic、RocksDB 目录、ZK 路径</li>
+  <li><strong>配置隔离</strong>：每个 Group 的 <code>clusterName</code> 相同，<code>groupName</code> 不同</li>
+</ol>
+
+<div class="info-box">
+  <strong>预期效果</strong>：<strong>TPS 线性扩展</strong>，N 个 Group 的总 TPS = N × 单 Group TPS。3 个 Group 可以达到 30,000 ~ 90,000 msg/s。
+</div>
+
+<h3>21.5 方案五：seekTimestamp 持久化优化</h3>
+
+<h4>当前问题</h4>
+
+<p>每次 <code>seekTimestamp++</code> 都要：加 <code>Batcher.lock</code> → 递增 → 写文件 → 解锁。这把锁同时保护 WriteBatch 写入和直投判断，导致扫描线程和消费线程互相等待：</p>
+
+<pre><code>// MetaService.java:75-87 - 当前实现
+public static void nextSeekTimestamp() {
+    Batcher.lock.lock();  // ← 和消费线程抢同一把锁
+    try {
+        seekTimestamp++;
+        // 每次都同步写文件
+        boolean result = FileIOUtils.writeFileFromString(
+            dbConfig.getSeekTimestampPath(), String.valueOf(seekTimestamp));
+    } finally {
+        Batcher.lock.unlock();
+    }
+}</code></pre>
+
+<h4>改进方案</h4>
+
+<p><strong>优化 1：异步批量持久化</strong></p>
+
+<p>seekTimestamp 不需要每次递增都写文件。因为 Chronos 重启后可以从 ZK 获取最后的 seekTimestamp，最多重复扫描几秒的数据（at-least-once 语义本身允许重复）：</p>
+
+<pre><code>// 改进后：每 N 秒持久化一次，而不是每次递增都写
+private static final ScheduledExecutorService PERSIST_SCHEDULER = ...;
+
+static {
+    PERSIST_SCHEDULER.scheduleWithFixedDelay(() -&gt; {
+        FileIOUtils.writeFileFromString(
+            dbConfig.getSeekTimestampPath(), String.valueOf(seekTimestamp));
+    }, 1, 1, TimeUnit.SECONDS);  // 每秒持久化一次
+}
+
+public static void nextSeekTimestamp() {
+    seekTimestamp++;  // 只做内存递增，不写文件
+}</code></pre>
+
+<p><strong>优化 2：锁分离</strong></p>
+
+<p>将 seekTimestamp 的递增从 <code>Batcher.lock</code> 中剥离，使用独立的轻量级同步：</p>
+
+<pre><code>// 改进后：seekTimestamp 使用 AtomicLong，不再需要 Batcher.lock
+private static final AtomicLong seekTimestamp = new AtomicLong(-1);
+
+public static void nextSeekTimestamp() {
+    seekTimestamp.incrementAndGet();  // CAS 操作，无锁
+}</code></pre>
+
+<div class="warn-box">
+  原来需要加 <code>Batcher.lock</code> 的原因是保证 <code>checkAndPutToDefaultCF()</code> 中的直投判断和 seekTimestamp 递增不交错。锁分离后需要仔细处理直投判断的边界条件，确保不会丢消息。
+</div>
+
+<div class="info-box">
+  <strong>预期效果</strong>：
+  <ul>
+    <li>去掉文件 IO：每秒少写几十次文件</li>
+    <li>锁分离后消费线程和扫描线程不再互相阻塞</li>
+    <li>整体 TPS 提升 <strong>5%~10%</strong>（收益相对较小，但实现简单）</li>
+  </ul>
+</div>
+
+<h3>21.6 方案对比总结</h3>
+
+<table>
+  <thead>
+    <tr><th>方案</th><th>改动范围</th><th>实现难度</th><th>TPS 提升</th><th>是否需要修改代码</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><strong>方案一：扫描发送解耦</strong></td><td>MqPushService</td><td>中</td><td style="color:#27ae60;font-weight:bold;">3~4x</td><td>是</td></tr>
+    <tr><td><strong>方案二：扫描并行化</strong></td><td>PushWorker + MqPushService</td><td>中</td><td style="color:#27ae60;font-weight:bold;">Nx（N=并行度）</td><td>是</td></tr>
+    <tr><td><strong>方案三：增加发送线程</strong></td><td>chronos.yaml</td><td style="color:#27ae60;font-weight:bold;">低</td><td style="color:#27ae60;font-weight:bold;">2~4x</td><td>否（仅配置）</td></tr>
+    <tr><td><strong>方案四：多 Group 分片</strong></td><td>PProxy + 部署架构</td><td style="color:#e74c3c;font-weight:bold;">高</td><td style="color:#27ae60;font-weight:bold;">线性扩展</td><td>是（PProxy 路由）</td></tr>
+    <tr><td><strong>方案五：seekTimestamp 优化</strong></td><td>MetaService</td><td style="color:#27ae60;font-weight:bold;">低</td><td>5%~10%</td><td>是</td></tr>
+  </tbody>
+</table>
+
+<h4>推荐实施顺序</h4>
+
+<div class="mermaid">
+flowchart TB
+  S1["第一步：方案三（配置调优）<br/>零成本，立即见效"] --> S2["第二步：方案一（扫描发送解耦）<br/>解决最大瓶颈 78%，收益最高"]
+  S2 --> S3["第三步：方案五（seekTimestamp 优化）<br/>改动小，消除锁竞争"]
+  S3 --> S4["第四步：方案二（扫描并行化）<br/>解决积压追赶场景"]
+  S4 --> S5["第五步：方案四（多 Group 分片）<br/>单机优化到极限后，水平扩展"]
+
+  style S1 fill:#27ae60,color:#fff
+  style S2 fill:#2980b9,color:#fff
+  style S3 fill:#8e44ad,color:#fff
+  style S4 fill:#d35400,color:#fff
+  style S5 fill:#c0392b,color:#fff
+</div>
+
+<script>
+  mermaid.initialize({
+    startOnLoad: true,
+    theme: 'default',
+    flowchart: {
+      useMaxWidth: true,
+      htmlLabels: true,
+      curve: 'basis'
+    },
+    sequence: {
+      useMaxWidth: true,
+      actorMargin: 80,
+      noteMargin: 10
+    }
+  });
+</script>
+
+</body>
+</html>
